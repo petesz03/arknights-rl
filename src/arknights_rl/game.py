@@ -1,0 +1,349 @@
+from __future__ import annotations
+
+import copy
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import Enum
+
+import numpy as np
+
+from arknights_rl.board import Board, Direction, Route, build_route
+from arknights_rl.specs import DamageType, OperatorSpec, Pos, Specs, StageSpec
+from arknights_rl.units import EPSILON, Enemy, Operator, Unit
+
+TICKS_PER_SECOND = 30
+REDEPLOY_COST_STEP = 0.5
+MAX_COST_MULTIPLIER = 2.0
+RETREAT_REFUND = 0.5
+
+
+class Outcome(Enum):
+    ONGOING = "ongoing"
+    VICTORY = "victory"
+    DEFEAT = "defeat"
+
+
+class IllegalAction(ValueError):
+    pass
+
+
+@dataclass
+class Card:
+    index: int
+    spec: OperatorSpec
+    operator: Operator | None = None
+    cooldown: float = 0.0
+    deploy_count: int = 0
+    cost_paid: int = 0
+
+    @property
+    def deployed(self) -> bool:
+        return self.operator is not None
+
+    @property
+    def ready(self) -> bool:
+        return self.operator is None and self.cooldown <= 0
+
+    def cost(self) -> int:
+        multiplier = min(1.0 + REDEPLOY_COST_STEP * self.deploy_count, MAX_COST_MULTIPLIER)
+        return math.floor(self.spec.cost * multiplier + 0.5)
+
+
+class Game:
+    def __init__(
+        self,
+        stage: StageSpec,
+        squad: Sequence[str],
+        specs: Specs,
+        *,
+        seed: int = 0,
+        ticks_per_second: int = TICKS_PER_SECOND,
+    ) -> None:
+        if ticks_per_second <= 0:
+            raise ValueError("ticks_per_second must be positive")
+        if not squad or len(set(squad)) != len(squad):
+            raise ValueError("squad must be non-empty with no repeated operators")
+        self.stage = stage
+        self.board = Board(stage.map)
+        self.routes: dict[str, Route] = {r.id: build_route(self.board, r) for r in stage.routes}
+        self.ticks_per_second = ticks_per_second
+        self.tick_count = 0
+        self.rng = np.random.default_rng(seed)
+
+        self.dp = float(stage.initial_dp)
+        self.life_points = stage.life_points
+        self.cards = [Card(i, specs.operator(op_id)) for i, op_id in enumerate(squad)]
+        self.operators: dict[int, Operator] = {}
+        self.enemies: dict[int, Enemy] = {}
+        self.outcome = Outcome.ONGOING
+
+        queue = []
+        for s in stage.spawns:
+            enemy = specs.enemy(s.enemy)
+            if enemy.flying != self.routes[s.route].flying:
+                raise ValueError(f"enemy {s.enemy} cannot use route {s.route}")
+            for i in range(s.count):
+                tick = round((s.time + i * s.interval) * ticks_per_second)
+                queue.append((tick, enemy, s.route))
+        self._spawn_queue = sorted(
+            queue, key=lambda item: item[0]
+        )  # stable: same-tick spawns keep file order
+        self._next_spawn = 0
+        self._last_uid = 0
+
+        self.kills = 0
+        self.leaks = 0
+        self.operators_lost = 0
+        self.log: list[tuple[int, str]] = []
+
+    @property
+    def dt(self) -> float:
+        return 1.0 / self.ticks_per_second
+
+    @property
+    def seconds(self) -> float:
+        return self.tick_count / self.ticks_per_second
+
+    @property
+    def is_over(self) -> bool:
+        return self.outcome is not Outcome.ONGOING
+
+    @property
+    def dp_whole(self) -> int:
+        return math.floor(self.dp + EPSILON)
+
+    @property
+    def spawns_total(self) -> int:
+        return len(self._spawn_queue)
+
+    @property
+    def spawns_remaining(self) -> int:
+        return len(self._spawn_queue) - self._next_spawn
+
+    def operator_at(self, pos: Pos) -> Operator | None:
+        return next((op for op in self.operators.values() if op.pos == pos), None)
+
+    def card(self, index: int) -> Card:
+        if not 0 <= index < len(self.cards):
+            raise IndexError(f"no card at index {index}")
+        return self.cards[index]
+
+    def clone(self) -> Game:
+        return copy.deepcopy(self)
+
+    def check_deploy(self, card_index: int, pos: Pos, facing: Direction) -> str | None:
+        if self.is_over:
+            return "the stage is over"
+        if not 0 <= card_index < len(self.cards):
+            return f"no card at index {card_index}"
+        card = self.cards[card_index]
+        if card.deployed:
+            return f"card {card_index} is already deployed"
+        if card.cooldown > 0:
+            return f"card {card_index} is on cooldown ({card.cooldown:.1f}s)"
+        if sum(c.deployed for c in self.cards) >= self.stage.deploy_limit:
+            return "deployment limit reached"
+        if self.dp + EPSILON < card.cost():
+            return f"not enough DP ({self.dp_whole} < {card.cost()})"
+        if not self.board.can_deploy(pos, card.spec.ranged):
+            kind = "ranged" if card.spec.ranged else "melee"
+            return f"{card.spec.id} ({kind}) cannot deploy on {pos}"
+        if self.operator_at(pos) is not None:
+            return f"{pos} is occupied"
+        return None
+
+    def deploy(self, card_index: int, pos: Pos, facing: Direction) -> Operator:
+        self._require(self.check_deploy(card_index, pos, facing))
+        card = self.cards[card_index]
+        cost = card.cost()
+        self.dp -= cost
+        op = Operator(self._new_uid(), card.spec, card_index, pos, facing)
+        self.operators[op.uid] = op
+        card.operator = op
+        card.cost_paid = cost
+        card.deploy_count += 1
+        self._log(f"deployed {card.spec.id} at {pos} facing {facing.name} for {cost} DP")
+        return op
+
+    def check_retreat(self, card_index: int) -> str | None:
+        if self.is_over:
+            return "the stage is over"
+        if self._deployed_operator(card_index) is None:
+            return f"card {card_index} is not deployed"
+        return None
+
+    def retreat(self, card_index: int) -> None:
+        self._require(self.check_retreat(card_index))
+        op = self._deployed_operator(card_index)
+        assert op is not None
+        self._remove_operator(op)
+        refund = math.floor(self.cards[card_index].cost_paid * RETREAT_REFUND)
+        self.dp = min(self.dp + refund, self.stage.max_dp)
+        self._log(f"retreated {op.spec.id}, refunded {refund} DP")
+
+    def check_skill(self, card_index: int) -> str | None:
+        if self.is_over:
+            return "the stage is over"
+        op = self._deployed_operator(card_index)
+        if op is None:
+            return f"card {card_index} is not deployed"
+        if op.skill is None:
+            return f"{op.spec.id} has no skill"
+        if op.skill.spec.auto:
+            return f"{op.skill.spec.id} activates automatically"
+        if not op.skill.ready:
+            return f"{op.skill.spec.id} is not ready"
+        return None
+
+    def use_skill(self, card_index: int) -> None:
+        self._require(self.check_skill(card_index))
+        op = self._deployed_operator(card_index)
+        assert op is not None and op.skill is not None
+        op.skill.activate(op)
+        self._log(f"{op.spec.id} used {op.skill.spec.id}")
+
+    def advance(self, seconds: float) -> None:
+        for _ in range(round(seconds * self.ticks_per_second)):
+            if self.is_over:
+                break
+            self.tick()
+
+    def tick(self) -> None:
+        if self.is_over:
+            return
+        self.tick_count += 1
+        # Step order is part of the game rules.
+        dt = self.dt
+        self._spawn_enemies()
+        self._regen_dp_and_cooldowns(dt)
+        self._update_skills(dt)
+        self._move_enemies(dt)
+        self._block_enemies()
+        self._resolve_attacks(dt)
+        self._remove_dead()
+        self._check_end()
+
+    def _spawn_enemies(self) -> None:
+        queue = self._spawn_queue
+        while self._next_spawn < len(queue) and queue[self._next_spawn][0] <= self.tick_count:
+            _, spec, route_id = queue[self._next_spawn]
+            enemy = Enemy(self._new_uid(), spec, self.routes[route_id])
+            self.enemies[enemy.uid] = enemy
+            self._next_spawn += 1
+            self._log(f"spawned {spec.id} #{enemy.uid} on {route_id}")
+
+    def _regen_dp_and_cooldowns(self, dt: float) -> None:
+        self.dp = min(self.dp + self.stage.dp_per_second * dt, self.stage.max_dp)
+        for card in self.cards:
+            if card.cooldown > 0:
+                card.cooldown -= dt
+                if card.cooldown <= EPSILON:
+                    card.cooldown = 0.0
+
+    def _update_skills(self, dt: float) -> None:
+        for op in self.operators.values():
+            if op.skill is None:
+                continue
+            op.skill.tick(op, dt)
+            if op.skill.spec.auto and op.skill.ready:
+                op.skill.activate(op)
+                self._log(f"{op.spec.id} auto-used {op.skill.spec.id}")
+
+    def _move_enemies(self, dt: float) -> None:
+        for enemy in self.enemies.values():
+            enemy.move(dt)
+
+    def _block_enemies(self) -> None:
+        for enemy in self.enemies.values():
+            if enemy.blocked_by is not None or enemy.spec.flying:
+                continue
+            op = self.operator_at(enemy.tile)
+            if op is not None and op.can_block(enemy):
+                op.block(enemy)
+
+    def _resolve_attacks(self, dt: float) -> None:
+        operators = list(self.operators.values())
+        enemies = list(self.enemies.values())
+        attackers: list[Unit] = [*operators, *enemies]
+        for unit in attackers:
+            if not unit.alive:
+                continue
+            unit.attack_cooldown -= dt
+            if unit.attack_cooldown > EPSILON:
+                continue
+            if isinstance(unit, Operator):
+                targets = unit.pick_targets(enemies, operators)
+            else:
+                assert isinstance(unit, Enemy)
+                targets = unit.pick_targets(operators)
+            if not targets:
+                unit.attack_cooldown = max(
+                    unit.attack_cooldown, 0.0
+                )  # idle time doesn't bank attacks
+                continue
+            atk = unit.stat("atk")
+            for target in targets:
+                if unit.damage_type is DamageType.HEALING:
+                    target.heal(atk)
+                else:
+                    target.take_damage(atk, unit.damage_type, unit.uid)
+            unit.on_attack()
+            # Add rather than assign so sub-tick overshoot carries over and the rate stays exact.
+            unit.attack_cooldown += unit.attack_interval()
+
+    def _remove_dead(self) -> None:
+        for enemy in [e for e in self.enemies.values() if not e.alive]:
+            self._remove_enemy(enemy)
+            self.kills += 1
+            self._log(f"{enemy.spec.id} #{enemy.uid} killed by #{enemy.last_attacker}")
+        for op in [o for o in self.operators.values() if not o.alive]:
+            self._remove_operator(op)
+            self.operators_lost += 1
+            self._log(f"{op.spec.id} was killed")
+
+    def _check_end(self) -> None:
+        for enemy in [e for e in self.enemies.values() if e.reached_goal]:
+            self._remove_enemy(enemy)
+            self.leaks += 1
+            self.life_points = max(self.life_points - enemy.spec.life_point_damage, 0)
+            self._log(f"{enemy.spec.id} #{enemy.uid} reached home; LP {self.life_points}")
+        if self.life_points <= 0:
+            self.outcome = Outcome.DEFEAT
+        elif self.spawns_remaining == 0 and not self.enemies:
+            self.outcome = Outcome.VICTORY  # leaks don't prevent victory
+        if self.is_over:
+            self._log(f"stage ended: {self.outcome.name}")
+
+    def _deployed_operator(self, card_index: int) -> Operator | None:
+        if 0 <= card_index < len(self.cards):
+            return self.cards[card_index].operator
+        return None
+
+    def _remove_operator(self, op: Operator) -> None:
+        del self.operators[op.uid]
+        for enemy_uid in op.blocking:
+            if enemy_uid in self.enemies:
+                self.enemies[enemy_uid].blocked_by = None
+        op.blocking.clear()
+        card = self.cards[op.card_index]
+        card.operator = None
+        card.cooldown = card.spec.redeploy_time
+
+    def _remove_enemy(self, enemy: Enemy) -> None:
+        del self.enemies[enemy.uid]
+        if enemy.blocked_by is not None and enemy.blocked_by in self.operators:
+            self.operators[enemy.blocked_by].blocking.pop(enemy.uid, None)
+        enemy.blocked_by = None
+
+    def _new_uid(self) -> int:
+        self._last_uid += 1
+        return self._last_uid
+
+    def _log(self, message: str) -> None:
+        self.log.append((self.tick_count, message))
+
+    @staticmethod
+    def _require(reason: str | None) -> None:
+        if reason is not None:
+            raise IllegalAction(reason)
