@@ -9,7 +9,7 @@ from enum import Enum
 import numpy as np
 
 from arknights_rl.board import Board, Direction, Route, build_route
-from arknights_rl.specs import DamageType, OperatorSpec, Pos, Specs, StageSpec
+from arknights_rl.specs import DamageType, EnemySpec, OperatorSpec, Pos, Specs, StageSpec
 from arknights_rl.units import EPSILON, Enemy, Operator, Unit
 
 TICKS_PER_SECOND = 30
@@ -121,6 +121,10 @@ class Game:
     def spawns_remaining(self) -> int:
         return len(self._spawn_queue) - self._next_spawn
 
+    def upcoming_spawns(self, limit: int) -> list[tuple[float, EnemySpec, str]]:
+        pending = self._spawn_queue[self._next_spawn : self._next_spawn + limit]
+        return [(tick / self.ticks_per_second, spec, route) for tick, spec, route in pending]
+
     def operator_at(self, pos: Pos) -> Operator | None:
         return next((op for op in self.operators.values() if op.pos == pos), None)
 
@@ -139,9 +143,9 @@ class Game:
             return f"no card at index {card_index}"
         card = self.cards[card_index]
         if card.deployed:
-            return f"card {card_index} is already deployed"
+            return f"{card.spec.id} is already deployed"
         if card.cooldown > 0:
-            return f"card {card_index} is on cooldown ({card.cooldown:.1f}s)"
+            return f"{card.spec.id} is on cooldown ({card.cooldown:.1f}s)"
         if sum(c.deployed for c in self.cards) >= self.stage.deploy_limit:
             return "deployment limit reached"
         if self.dp + EPSILON < card.cost():
@@ -170,7 +174,7 @@ class Game:
         if self.is_over:
             return "the stage is over"
         if self._deployed_operator(card_index) is None:
-            return f"card {card_index} is not deployed"
+            return f"{self._card_name(card_index)} is not deployed"
         return None
 
     def retreat(self, card_index: int) -> None:
@@ -187,7 +191,7 @@ class Game:
             return "the stage is over"
         op = self._deployed_operator(card_index)
         if op is None:
-            return f"card {card_index} is not deployed"
+            return f"{self._card_name(card_index)} is not deployed"
         if op.skill is None:
             return f"{op.spec.id} has no skill"
         if op.skill.spec.auto:
@@ -314,6 +318,11 @@ class Game:
             self.outcome = Outcome.VICTORY  # leaks don't prevent victory
         if self.is_over:
             self._log(f"stage ended: {self.outcome.name}")
+
+    def _card_name(self, card_index: int) -> str:
+        if 0 <= card_index < len(self.cards):
+            return self.cards[card_index].spec.id
+        return f"card {card_index}"
 
     def _deployed_operator(self, card_index: int) -> Operator | None:
         if 0 <= card_index < len(self.cards):
