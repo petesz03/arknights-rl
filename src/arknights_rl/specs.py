@@ -129,11 +129,26 @@ class SpawnSpec:
 
 
 @dataclass(frozen=True)
+class WaveSpec:
+    spawns: tuple[SpawnSpec, ...]
+    pre_delay: float = 0.0
+    post_delay: float = 0.0
+    max_wait: float | None = None  # None or < 0: wait until all wave enemies leave the field
+
+    def __post_init__(self) -> None:
+        if self.pre_delay < 0 or self.post_delay < 0:
+            raise ValueError("wave: pre_delay and post_delay cannot be negative")
+        if self.max_wait is not None and self.max_wait < 0:
+            object.__setattr__(self, "max_wait", None)
+
+
+@dataclass(frozen=True)
 class StageSpec:
     id: str
     map: tuple[str, ...]
     routes: tuple[RouteSpec, ...]
-    spawns: tuple[SpawnSpec, ...]
+    spawns: tuple[SpawnSpec, ...] = ()
+    waves: tuple[WaveSpec, ...] = ()
     initial_dp: int = 10
     dp_per_second: float = 1.0
     max_dp: int = 99
@@ -141,14 +156,22 @@ class StageSpec:
     deploy_limit: int = 8
 
     def __post_init__(self) -> None:
+        if self.spawns and self.waves:
+            raise ValueError(f"stage {self.id}: specify either spawns or waves, not both")
         route_ids = [r.id for r in self.routes]
         if len(set(route_ids)) != len(route_ids):
             raise ValueError(f"stage {self.id}: duplicate route ids")
-        unknown = {s.route for s in self.spawns} - set(route_ids)
+        all_spawns = [s for w in self.all_waves() for s in w.spawns]
+        unknown = {s.route for s in all_spawns} - set(route_ids)
         if unknown:
             raise ValueError(f"stage {self.id}: spawns use unknown routes {sorted(unknown)}")
         if self.life_points < 1 or self.deploy_limit < 1 or self.max_dp < 0:
             raise ValueError(f"stage {self.id}: invalid life_points/deploy_limit/max_dp")
+
+    def all_waves(self) -> tuple[WaveSpec, ...]:
+        if self.waves:
+            return self.waves
+        return (WaveSpec(spawns=self.spawns),) if self.spawns else ()
 
 
 @dataclass
@@ -236,6 +259,26 @@ def parse_enemy(raw: Raw) -> EnemySpec:
     )
 
 
+def parse_spawn(raw: Raw) -> SpawnSpec:
+    return SpawnSpec(
+        time=float(raw["time"]),
+        enemy=raw["enemy"],
+        route=raw["route"],
+        count=int(raw.get("count", 1)),
+        interval=float(raw.get("interval", 0.0)),
+    )
+
+
+def parse_wave(raw: Raw) -> WaveSpec:
+    max_wait = raw.get("max_wait")
+    return WaveSpec(
+        spawns=tuple(parse_spawn(s) for s in raw.get("spawns", ())),
+        pre_delay=float(raw.get("pre_delay", 0.0)),
+        post_delay=float(raw.get("post_delay", 0.0)),
+        max_wait=None if max_wait is None else float(max_wait),
+    )
+
+
 def parse_stage(raw: Raw) -> StageSpec:
     return StageSpec(
         id=raw["id"],
@@ -250,16 +293,8 @@ def parse_stage(raw: Raw) -> StageSpec:
             )
             for r in raw["routes"]
         ),
-        spawns=tuple(
-            SpawnSpec(
-                time=float(s["time"]),
-                enemy=s["enemy"],
-                route=s["route"],
-                count=int(s.get("count", 1)),
-                interval=float(s.get("interval", 0.0)),
-            )
-            for s in raw["spawns"]
-        ),
+        spawns=tuple(parse_spawn(s) for s in raw.get("spawns", ())),
+        waves=tuple(parse_wave(w) for w in raw.get("waves", ())),
         initial_dp=int(raw.get("initial_dp", 10)),
         dp_per_second=float(raw.get("dp_per_second", 1.0)),
         max_dp=int(raw.get("max_dp", 99)),

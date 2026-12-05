@@ -43,34 +43,53 @@
       "flying": true
     }
   ],
-  "spawns": [
+  "waves": [
     {
-      "time": 5,
-      "enemy": "soldier",
-      "route": "west",
-      "count": 4,
-      "interval": 3
+      "pre_delay": 0.0,
+      "post_delay": 2.0,
+      "max_wait": 12.0,
+      "spawns": [
+        {
+          "time": 5,
+          "enemy": "soldier",
+          "route": "west",
+          "count": 4,
+          "interval": 3
+        }
+      ]
     },
     {
-      "time": 20,
-      "enemy": "hound",
-      "route": "south",
-      "count": 3,
-      "interval": 2
+      "pre_delay": 1.0,
+      "post_delay": 2.0,
+      "max_wait": 12.0,
+      "spawns": [
+        {
+          "time": 0,
+          "enemy": "hound",
+          "route": "south",
+          "count": 3,
+          "interval": 2
+        }
+      ]
     },
     {
-      "time": 35,
-      "enemy": "drone",
-      "route": "air",
-      "count": 2,
-      "interval": 4
-    },
-    {
-      "time": 45,
-      "enemy": "soldier",
-      "route": "south",
-      "count": 4,
-      "interval": 3
+      "pre_delay": 1.0,
+      "spawns": [
+        {
+          "time": 0,
+          "enemy": "drone",
+          "route": "air",
+          "count": 2,
+          "interval": 4
+        },
+        {
+          "time": 6,
+          "enemy": "soldier",
+          "route": "south",
+          "count": 4,
+          "interval": 3
+        }
+      ]
     }
   ],
   "initial_dp": 10,

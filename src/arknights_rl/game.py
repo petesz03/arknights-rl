@@ -28,6 +28,14 @@ class IllegalAction(ValueError):
     pass
 
 
+@dataclass(frozen=True)
+class _Wave:
+    spawns: tuple[tuple[int, EnemySpec, str], ...]
+    pre_delay_ticks: int
+    post_delay_ticks: int
+    max_wait_ticks: int | None
+
+
 @dataclass
 class Card:
     index: int
@@ -78,18 +86,35 @@ class Game:
         self.enemies: dict[int, Enemy] = {}
         self.outcome = Outcome.ONGOING
 
-        queue = []
-        for s in stage.spawns:
-            enemy = specs.enemy(s.enemy)
-            if enemy.flying != self.routes[s.route].flying:
-                raise ValueError(f"enemy {s.enemy} cannot use route {s.route}")
-            for i in range(s.count):
-                tick = round((s.time + i * s.interval) * ticks_per_second)
-                queue.append((tick, enemy, s.route))
-        self._spawn_queue = sorted(
-            queue, key=lambda item: item[0]
-        )  # stable: same-tick spawns keep file order
-        self._next_spawn = 0
+        waves: list[_Wave] = []
+        for wave in stage.all_waves():
+            items = []
+            for s in wave.spawns:
+                enemy = specs.enemy(s.enemy)
+                if enemy.flying != self.routes[s.route].flying:
+                    raise ValueError(f"enemy {s.enemy} cannot use route {s.route}")
+                for i in range(s.count):
+                    offset = round((s.time + i * s.interval) * ticks_per_second)
+                    items.append((offset, enemy, s.route))
+            items.sort(key=lambda item: item[0])  # stable: same-tick spawns keep file order
+            waves.append(
+                _Wave(
+                    spawns=tuple(items),
+                    pre_delay_ticks=round(wave.pre_delay * ticks_per_second),
+                    post_delay_ticks=round(wave.post_delay * ticks_per_second),
+                    max_wait_ticks=(
+                        None if wave.max_wait is None else round(wave.max_wait * ticks_per_second)
+                    ),
+                )
+            )
+        self._waves = tuple(waves)
+        self._wave_index = 0
+        self._wave_start_tick = self._waves[0].pre_delay_ticks if self._waves else 0
+        self._wave_next_spawn = 0
+        self._wave_wait_start_tick: int | None = None
+        self._wave_enemies: set[int] = set()
+        self._spawns_total = sum(len(w.spawns) for w in self._waves)
+        self._spawns_done = 0
         self._last_uid = 0
 
         self.kills = 0
@@ -115,15 +140,39 @@ class Game:
 
     @property
     def spawns_total(self) -> int:
-        return len(self._spawn_queue)
+        return self._spawns_total
 
     @property
     def spawns_remaining(self) -> int:
-        return len(self._spawn_queue) - self._next_spawn
+        return self._spawns_total - self._spawns_done
 
-    def upcoming_spawns(self, limit: int) -> list[tuple[float, EnemySpec, str]]:
-        pending = self._spawn_queue[self._next_spawn : self._next_spawn + limit]
-        return [(tick / self.ticks_per_second, spec, route) for tick, spec, route in pending]
+    @property
+    def wave_index(self) -> int:
+        return self._wave_index
+
+    @property
+    def waves_total(self) -> int:
+        return len(self._waves)
+
+    @property
+    def waiting_for_wave_clear(self) -> bool:
+        return self._wave_wait_start_tick is not None and self._wave_index + 1 < len(self._waves)
+
+    def upcoming_spawns(self, limit: int) -> list[tuple[float | None, EnemySpec, str]]:
+        if limit <= 0 or self._wave_index >= len(self._waves):
+            return []
+        result: list[tuple[float | None, EnemySpec, str]] = []
+        active = self._waves[self._wave_index]
+        for offset, spec, route in active.spawns[self._wave_next_spawn :]:
+            result.append(((self._wave_start_tick + offset) / self.ticks_per_second, spec, route))
+            if len(result) >= limit:
+                return result
+        for wave in self._waves[self._wave_index + 1 :]:
+            for _, spec, route in wave.spawns:
+                result.append((None, spec, route))
+                if len(result) >= limit:
+                    return result
+        return result
 
     def operator_at(self, pos: Pos) -> Operator | None:
         return next((op for op in self.operators.values() if op.pos == pos), None)
@@ -229,13 +278,55 @@ class Game:
         self._check_end()
 
     def _spawn_enemies(self) -> None:
-        queue = self._spawn_queue
-        while self._next_spawn < len(queue) and queue[self._next_spawn][0] <= self.tick_count:
-            _, spec, route_id = queue[self._next_spawn]
-            enemy = Enemy(self._new_uid(), spec, self.routes[route_id])
-            self.enemies[enemy.uid] = enemy
-            self._next_spawn += 1
-            self._log(f"spawned {spec.id} #{enemy.uid} on {route_id}")
+        while self._wave_index < len(self._waves):
+            wave = self._waves[self._wave_index]
+            if self.tick_count < self._wave_start_tick:
+                break
+            while (
+                self._wave_next_spawn < len(wave.spawns)
+                and self._wave_start_tick + wave.spawns[self._wave_next_spawn][0] <= self.tick_count
+            ):
+                _, spec, route_id = wave.spawns[self._wave_next_spawn]
+                enemy = Enemy(self._new_uid(), spec, self.routes[route_id])
+                self.enemies[enemy.uid] = enemy
+                self._wave_enemies.add(enemy.uid)
+                self._wave_next_spawn += 1
+                self._spawns_done += 1
+                self._log(f"spawned {spec.id} #{enemy.uid} on {route_id}")
+            if self._wave_next_spawn < len(wave.spawns):
+                break
+            if self._wave_wait_start_tick is None:
+                self._wave_wait_start_tick = self.tick_count
+            if self._wave_index + 1 >= len(self._waves):
+                break
+            timed_out = (
+                wave.max_wait_ticks is not None
+                and self.tick_count - self._wave_wait_start_tick >= wave.max_wait_ticks
+            )
+            if not self._wave_enemies or timed_out:
+                self._start_next_wave(self.tick_count)
+                continue
+            break
+
+    def _check_wave_clear(self) -> None:
+        if (
+            self.is_over
+            or self._wave_wait_start_tick is None
+            or self._wave_enemies
+            or self._wave_index + 1 >= len(self._waves)
+        ):
+            return
+        self._start_next_wave(self.tick_count)
+
+    def _start_next_wave(self, cleared_at_tick: int) -> None:
+        prev = self._waves[self._wave_index]
+        self._wave_index += 1
+        nxt = self._waves[self._wave_index]
+        self._wave_start_tick = cleared_at_tick + prev.post_delay_ticks + nxt.pre_delay_ticks
+        self._wave_next_spawn = 0
+        self._wave_wait_start_tick = None
+        self._wave_enemies.clear()
+        self._log(f"wave {self._wave_index + 1} queued")
 
     def _regen_dp_and_cooldowns(self, dt: float) -> None:
         self.dp = min(self.dp + self.stage.dp_per_second * dt, self.stage.max_dp)
@@ -310,6 +401,7 @@ class Game:
             self._remove_operator(op)
             self.operators_lost += 1
             self._log(f"{op.spec.id} was killed")
+        self._check_wave_clear()
 
     def _check_end(self) -> None:
         for enemy in [e for e in self.enemies.values() if e.reached_goal]:
@@ -319,8 +411,10 @@ class Game:
             self._log(f"{enemy.spec.id} #{enemy.uid} reached home; LP {self.life_points}")
         if self.life_points <= 0:
             self.outcome = Outcome.DEFEAT
-        elif self.spawns_remaining == 0 and not self.enemies:
-            self.outcome = Outcome.VICTORY  # leaks don't prevent victory
+        else:
+            self._check_wave_clear()
+            if self.spawns_remaining == 0 and not self.enemies:
+                self.outcome = Outcome.VICTORY  # leaks don't prevent victory
         if self.is_over:
             self._log(f"stage ended: {self.outcome.name}")
 
@@ -346,6 +440,7 @@ class Game:
 
     def _remove_enemy(self, enemy: Enemy) -> None:
         del self.enemies[enemy.uid]
+        self._wave_enemies.discard(enemy.uid)
         if enemy.blocked_by is not None and enemy.blocked_by in self.operators:
             self.operators[enemy.blocked_by].blocking.pop(enemy.uid, None)
         enemy.blocked_by = None
