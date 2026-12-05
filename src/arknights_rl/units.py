@@ -9,6 +9,7 @@ from arknights_rl.specs import DamageType, EnemySpec, OperatorSpec, Pos, SkillSp
 EPSILON = 1e-9
 MIN_DAMAGE_RATIO = 0.05
 MIN_ASPD, MAX_ASPD = 10.0, 600.0
+BLOCK_HALF_EXTENT = 0.5
 
 
 def mitigate(raw: float, damage_type: DamageType, def_: float, res: float) -> float:
@@ -144,6 +145,13 @@ class Operator(Unit):
         used = sum(self.blocking.values())
         return used + enemy.spec.block_cost <= int(self.stat("block"))
 
+    def overlaps(self, enemy: Enemy) -> bool:
+        er, ec = enemy.position
+        or_, oc = self.position
+        # Strict inequality so enemies centered on an adjacent parallel lane do not get blocked.
+        limit = 2.0 * BLOCK_HALF_EXTENT - EPSILON
+        return abs(er - or_) < limit and abs(ec - oc) < limit
+
     def block(self, enemy: Enemy) -> None:
         if not self.can_block(enemy):
             raise ValueError(f"operator {self.uid} has no room to block enemy {enemy.uid}")
@@ -164,7 +172,7 @@ class Operator(Unit):
             e
             for e in enemies
             if e.alive
-            and e.tile in self.range_tiles
+            and (e.blocked_by == self.uid or e.tile in self.range_tiles)
             and (self.spec.hits_flying or not e.spec.flying)
         ]
         in_range.sort(key=lambda e: (e.blocked_by != self.uid, e.remaining, e.uid))

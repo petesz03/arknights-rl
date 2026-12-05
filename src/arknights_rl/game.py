@@ -262,8 +262,13 @@ class Game:
         for enemy in self.enemies.values():
             if enemy.blocked_by is not None or enemy.spec.flying:
                 continue
-            op = self.operator_at(enemy.tile)
-            if op is not None and op.can_block(enemy):
+            candidates = [
+                op
+                for op in self.operators.values()
+                if self.board.walkable(op.pos) and op.can_block(enemy) and op.overlaps(enemy)
+            ]
+            if candidates:
+                op = min(candidates, key=lambda o: (math.dist(enemy.position, o.position), o.uid))
                 op.block(enemy)
 
     def _resolve_attacks(self, dt: float) -> None:
