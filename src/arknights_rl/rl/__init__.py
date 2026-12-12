@@ -10,3 +10,11 @@ __all__ = [
     "RandomAgent",
     "Transition",
 ]
+
+try:
+    from arknights_rl.rl.ppo import MaskablePPO as MaskablePPO
+except ModuleNotFoundError as exc:
+    if exc.name != "torch":
+        raise
+else:
+    __all__.append("MaskablePPO")
