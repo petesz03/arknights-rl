@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Self
 
 import numpy as np
 
 from arknights_rl.env import Action, ArknightsEnv
-from arknights_rl.rl.spec import ActionMask, EpisodeResult, Obs, RLSpec
+from arknights_rl.rl.spec import ActionMask, EpisodeResult, EvalSummary, Obs, RLSpec
 
 
 class RandomAgent(RLSpec):
@@ -25,11 +26,20 @@ class RandomAgent(RLSpec):
         self._seed = seed
 
     def act(self, obs: Obs, action_mask: ActionMask, *, deterministic: bool = False) -> int:
-        if self.wait_prob is None:
-            return self.sample_legal(action_mask)
         legal = self.legal_actions(action_mask)
         if legal.size == 0:
             raise ValueError("action_mask has no legal actions")
+        if deterministic:
+            if self.wait_prob is None:
+                return int(legal[0])
+            non_wait = legal[legal != 0]
+            if non_wait.size == 0:
+                return int(legal[0])
+            if not bool(action_mask[0]):
+                return int(non_wait[0])
+            return 0 if self.wait_prob >= 0.5 else int(non_wait[0])
+        if self.wait_prob is None:
+            return int(self.rng.choice(legal))
         non_wait = legal[legal != 0]
         if non_wait.size == 0:
             return int(legal[0])
@@ -38,6 +48,38 @@ class RandomAgent(RLSpec):
         if float(self.rng.random()) < self.wait_prob:
             return 0
         return int(self.rng.choice(non_wait))
+
+    def run_episode(
+        self,
+        *,
+        env: ArknightsEnv | None = None,
+        seed: int | None = None,
+        deterministic: bool = False,
+        strict_mask: bool = False,
+    ) -> EpisodeResult:
+        return super().run_episode(
+            env=env,
+            seed=seed,
+            deterministic=deterministic,
+            strict_mask=strict_mask,
+        )
+
+    def evaluate(
+        self,
+        episodes: int = 10,
+        *,
+        env: ArknightsEnv | None = None,
+        seeds: Sequence[int] | None = None,
+        deterministic: bool = False,
+        strict_mask: bool = False,
+    ) -> EvalSummary:
+        return super().evaluate(
+            episodes,
+            env=env,
+            seeds=seeds,
+            deterministic=deterministic,
+            strict_mask=strict_mask,
+        )
 
     def train(self, total_steps: int, *, seed: int | None = None) -> dict[str, float]:
         if total_steps < 0:
