@@ -122,6 +122,9 @@ def _env_signature(env: ArknightsEnv) -> dict[str, Any]:
         "tiles": [list(tile) for tile in env.tiles],
         "decision_interval": env.decision_interval,
         "ticks_per_second": env.ticks_per_second,
+        "max_seconds": env.max_seconds,
+        "reward_weights": dict(env.reward_weights),
+        "illegal_action_penalty": env.illegal_action_penalty,
     }
 
 
