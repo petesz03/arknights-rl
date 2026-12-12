@@ -220,11 +220,21 @@ class RLSpec(ABC):
         legal = np.flatnonzero(mask_arr)
         if legal.size == 0:
             raise ValueError("action_mask has no legal actions")
-        scaled = logits_arr[legal] / temperature
-        shifted = scaled - np.max(scaled)
+        legal_logits = logits_arr[legal]
+        if np.any(np.isnan(legal_logits)):
+            raise ValueError("legal logits contain NaN")
+        probs = np.zeros(logits_arr.shape, dtype=np.float64)
+        pos_inf = np.isposinf(legal_logits)
+        if np.any(pos_inf):
+            probs[legal[pos_inf]] = 1.0 / int(pos_inf.sum())
+            return probs
+        max_logit = float(np.max(legal_logits))
+        if np.isneginf(max_logit):
+            probs[legal] = 1.0 / legal.size
+            return probs
+        shifted = (legal_logits - max_logit) / temperature
         exp = np.exp(shifted)
         total = float(exp.sum())
-        probs = np.zeros(logits_arr.shape, dtype=np.float64)
         probs[legal] = exp / total if total > 0.0 else 1.0 / legal.size
         return probs
 
