@@ -110,6 +110,21 @@ def _env_shapes(env: ArknightsEnv) -> tuple[tuple[int, int, int], tuple[int, int
     )
 
 
+def _env_signature(env: ArknightsEnv) -> dict[str, Any]:
+    grid_shape, cards_shape, globals_shape = _env_shapes(env)
+    return {
+        "grid": list(grid_shape),
+        "cards": list(cards_shape),
+        "globals": list(globals_shape),
+        "num_actions": env.num_actions,
+        "stage": env.stage.id,
+        "squad": list(env.squad),
+        "tiles": [list(tile) for tile in env.tiles],
+        "decision_interval": env.decision_interval,
+        "ticks_per_second": env.ticks_per_second,
+    }
+
+
 class MaskablePPO(RLSpec):
     def __init__(
         self,
@@ -461,12 +476,7 @@ class MaskablePPO(RLSpec):
                 "hidden_dim": self.hidden_dim,
                 "seed": self._seed,
             },
-            "shapes": {
-                "grid": list(self._grid_shape),
-                "cards": list(self._cards_shape),
-                "globals": list(self._globals_shape),
-                "num_actions": self.env.num_actions,
-            },
+            "env": _env_signature(self.env),
             "model_state_dict": self.network.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
             "rng_state": self.rng.bit_generator.state,
@@ -477,16 +487,18 @@ class MaskablePPO(RLSpec):
     @classmethod
     def load(cls, path: str | Path, env: ArknightsEnv, *, device: str = "auto") -> Self:
         data: dict[str, Any] = torch.load(Path(path), map_location="cpu", weights_only=True)
-        shapes = data["shapes"]
-        grid_shape, cards_shape, globals_shape = _env_shapes(env)
-        expected = {
-            "grid": list(grid_shape),
-            "cards": list(cards_shape),
-            "globals": list(globals_shape),
-            "num_actions": env.num_actions,
-        }
-        if shapes != expected:
-            raise ValueError(f"environment mismatch: checkpoint expects {shapes}, got {expected}")
+        saved = data["env"]
+        expected = _env_signature(env)
+        # Action indices decode through stage tiles and squad order; matching shapes is not enough.
+        mismatched = [key for key in expected if saved.get(key) != expected[key]]
+        if mismatched:
+            details = "; ".join(
+                "deploy tiles differ"
+                if key == "tiles"
+                else f"{key}: checkpoint={saved.get(key)!r}, env={expected[key]!r}"
+                for key in mismatched
+            )
+            raise ValueError(f"environment mismatch: {details}")
 
         cfg = data["config"]
         agent = cls(
