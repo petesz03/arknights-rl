@@ -6,9 +6,8 @@ from typing import Any, Self
 
 import numpy as np
 
-from arknights_rl.env import ArknightsEnv
-from arknights_rl.game import Outcome
-from arknights_rl.rl.spec import ActionMask, Obs, RLSpec
+from arknights_rl.env import Action, ArknightsEnv
+from arknights_rl.rl.spec import ActionMask, EpisodeResult, Obs, RLSpec
 
 
 class RandomAgent(RLSpec):
@@ -50,23 +49,57 @@ class RandomAgent(RLSpec):
             return {"steps": 0.0, "episodes": 0.0, "win_rate": 0.0, "mean_reward": 0.0}
 
         obs, info = self.env.reset(seed=int(self.rng.integers(2**31 - 1)))
+        self.on_episode_start(self.env)
         episodes = 0
         wins = 0
         episode_reward = 0.0
+        episode_steps = 0
+        illegal_actions = 0
+        episode_actions: list[Action] = []
         completed_rewards: list[float] = []
 
         for step in range(total_steps):
             action = self.act(obs, info["action_mask"], deterministic=False)
-            obs, raw_reward, terminated, truncated, info = self.env.step(action)
-            episode_reward += float(raw_reward)
-            if terminated or truncated:
+            decoded = self.env.decode(action)
+            next_obs, raw_reward, terminated, truncated, info = self.env.step(action)
+            reward = float(raw_reward)
+            done = terminated or truncated
+
+            episode_reward += reward
+            episode_steps += 1
+            if info.get("illegal_action"):
+                illegal_actions += 1
+            episode_actions.append(decoded)
+            self.on_step(obs, action, reward, next_obs, done, info)
+            obs = next_obs
+
+            if done:
+                game = self.env.game
+                result = EpisodeResult(
+                    outcome=game.outcome,
+                    total_reward=episode_reward,
+                    steps=episode_steps,
+                    seconds=game.seconds,
+                    kills=game.kills,
+                    leaks=game.leaks,
+                    life_points=game.life_points,
+                    operators_lost=game.operators_lost,
+                    illegal_actions=illegal_actions,
+                    truncated=truncated,
+                    actions=tuple(episode_actions),
+                )
+                self.on_episode_end(result)
                 episodes += 1
-                if self.env.game.outcome is Outcome.VICTORY:
+                if result.won:
                     wins += 1
                 completed_rewards.append(episode_reward)
                 episode_reward = 0.0
+                episode_steps = 0
+                illegal_actions = 0
+                episode_actions = []
                 if step + 1 < total_steps:
                     obs, info = self.env.reset(seed=int(self.rng.integers(2**31 - 1)))
+                    self.on_episode_start(self.env)
 
         return {
             "steps": float(total_steps),
