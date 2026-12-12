@@ -2,6 +2,7 @@ from arknights_rl.board import Board, Direction, Route, Tile
 from arknights_rl.env import ArknightsEnv
 from arknights_rl.game import Card, Game, IllegalAction, Outcome
 from arknights_rl.render import render_ascii
+from arknights_rl.rl import EpisodeResult, EvalSummary, RandomAgent, RLSpec, Transition
 from arknights_rl.specs import (
     DamageType,
     EnemySpec,
@@ -30,11 +31,15 @@ __all__ = [
     "Direction",
     "Enemy",
     "EnemySpec",
+    "EpisodeResult",
+    "EvalSummary",
     "Game",
     "IllegalAction",
     "Operator",
     "OperatorSpec",
     "Outcome",
+    "RLSpec",
+    "RandomAgent",
     "Route",
     "RouteSpec",
     "Skill",
@@ -44,6 +49,7 @@ __all__ = [
     "StageSpec",
     "Stats",
     "Tile",
+    "Transition",
     "Unit",
     "WaveSpec",
     "load_builtin_specs",
