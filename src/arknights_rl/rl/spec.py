@@ -329,6 +329,8 @@ class RLSpec(ABC):
         record_transitions: bool,
     ) -> tuple[list[Transition], EpisodeResult]:
         """Step through one episode, invoking hooks and optionally recording transitions."""
+        if env is not None:
+            self.check_env_compatible(env)
         target_env = self.env if env is None else env
         obs, info = target_env.reset(seed=seed)
         self.on_episode_start(target_env)
